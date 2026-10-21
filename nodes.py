@@ -305,12 +305,27 @@ class MiniMaxH3PDDAccApply:
         num_steps = config["num_steps"]
         sizes = resolve_partition(num_steps, nfe, partition)
 
+        # ---- native baked-PDD routing (core #17239) ----
+        # A checkpoint may ship its own PDD head bank: unet_config.pdd_steps > 1
+        # means FinalLayer.video_out/audio_out already hold pdd_steps stacked
+        # heads and the native forward consumes them from the sampler sigmas.
+        # The external head bank is then redundant — and its single-head shape
+        # check would hard-fail — so route to the native FinalLayer and keep
+        # only trunk LoRA + sigmas + shift guards.
+        pdd_steps = int(model.model.model_config.unet_config.get("pdd_steps", 1) or 1)
+        baked_pdd = pdd_steps > 1
+
         # ---- partition fingerprint (before any patching: fail on a mispair
         # early). fl2va/ref2va key sets are identical, so a crossed pairing
         # would otherwise apply cleanly and render silently wrong. Set
         # partition_check="off" to disable this model-type analysis entirely. ----
         meta = metadata or {}
-        if partition_check == "off":
+        if baked_pdd:
+            fp_note = (f"partition check skipped: native baked-PDD FinalLayer "
+                       f"({pdd_steps} stacked heads) — trunk fingerprints are "
+                       f"single-head; external head bank will NOT be applied")
+            logging.info("MiniMaxH3PDDAccApply: %s", fp_note)
+        elif partition_check == "off":
             fp_note = ("model-type check OFF (partition_check=off): trunk fingerprint "
                        "analysis skipped — cross-trunk mispairings are NOT detected")
             logging.info("MiniMaxH3PDDAccApply: %s", fp_note)
@@ -355,24 +370,36 @@ class MiniMaxH3PDDAccApply:
                          f"(alpha {config['alpha']})")
 
         # ---- head bank ----
-        final_layer = m.get_model_object("diffusion_model.final_layer")
-        for name, bank in (("video_out", vw), ("audio_out", aw)):
-            native = getattr(final_layer, name).weight
-            if tuple(native.shape) != tuple(bank.shape[1:]):
-                raise ValueError(f"head bank {name} {list(bank.shape[1:])} does not match model "
-                                 f"final_layer.{name} {list(native.shape)}")
-
-        fine_v = fine_sigmas(VIDEO_SHIFT, num_steps)
-        fine_a = fine_sigmas(AUDIO_SHIFT, num_steps)
-        vW, vB = fuse_heads(vw, vb, fine_v, sizes)
-        aW, aB = fuse_heads(aw, ab, fine_a, sizes)
-        heads = HeadBank(vW, vB, aW, aB)
         bounds = block_boundaries(num_steps, sizes)
-
         holder = SimpleNamespace(sigma_v=None, blk=None)
-        m.add_object_patch(
-            "diffusion_model.final_layer.forward",
-            make_pdd_final_forward(final_layer, heads, holder, bounds, on_off_grid, head_strength))
+        if baked_pdd:
+            # Native head bank in the checkpoint; the sampler sigmas below drive
+            # the core's own dt-weighted head fusion. Only trunk LoRA applies.
+            heads_note = (f"heads: native baked-PDD FinalLayer ({pdd_steps} stacked heads) — "
+                          f"external {num_steps}-head bank skipped, native forward consumes "
+                          f"the sampler sigmas below")
+        else:
+            final_layer = m.get_model_object("diffusion_model.final_layer")
+            for name, bank in (("video_out", vw), ("audio_out", aw)):
+                native = getattr(final_layer, name).weight
+                if tuple(native.shape) != tuple(bank.shape[1:]):
+                    raise ValueError(f"head bank {name} {list(bank.shape[1:])} does not match model "
+                                     f"final_layer.{name} {list(native.shape)}")
+
+            fine_v = fine_sigmas(VIDEO_SHIFT, num_steps)
+            fine_a = fine_sigmas(AUDIO_SHIFT, num_steps)
+            vW, vB = fuse_heads(vw, vb, fine_v, sizes)
+            aW, aB = fuse_heads(aw, ab, fine_a, sizes)
+            heads = HeadBank(vW, vB, aW, aB)
+
+            m.add_object_patch(
+                "diffusion_model.final_layer.forward",
+                make_pdd_final_forward(final_layer, heads, holder, bounds, on_off_grid, head_strength))
+            heads_note = (f"heads: video {list(vW.shape)}, audio {list(aW.shape)} fp32, "
+                          f"strength {head_strength}")
+
+        # Shift guards apply to both routes: the native PDD fusion derives head
+        # spans from the same shift-12 grid this wrapper enforces.
         m.remove_wrappers_with_key(get_wrappers_mp().DIFFUSION_MODEL, WRAPPER_KEY)
         m.add_wrapper_with_key(get_wrappers_mp().DIFFUSION_MODEL, WRAPPER_KEY,
                                make_wrapper(holder))
@@ -385,15 +412,15 @@ class MiniMaxH3PDDAccApply:
             f"{lora_note}\n"
             f"{fp_note}"
             + (f"\n{curve_note}" if curve_note else "") + "\n"
-            f"heads: video {list(vW.shape)}, audio {list(aW.shape)} fp32, "
-            f"strength {head_strength}\n"
+            f"{heads_note}\n"
             f"sigmas: {', '.join(f'{s:.6f}' for s in bounds)}\n"
             f"recipe: euler + these sigmas, CFG 1.0, SigmaShift 12/3. No turbo LoRA, no "
             f"T8/EasyCache/Spectrum, no PDD on a hybrid-merged trunk (untested)."
         )
         logging.info("MiniMaxH3PDDAccApply: %s (%s) steps=%d blocks=%s, %d lora modules, "
-                     "heads fused", pdd_file, config["source_format"], len(sizes),
-                     ",".join(map(str, sizes)), expected_modules)
+                     "%s", pdd_file, config["source_format"], len(sizes),
+                     ",".join(map(str, sizes)), expected_modules,
+                     "native baked-PDD heads" if baked_pdd else "heads fused")
         if curve_note:
             logging.info("MiniMaxH3PDDAccApply: %s", curve_note)
         return (m, sigmas, info)
